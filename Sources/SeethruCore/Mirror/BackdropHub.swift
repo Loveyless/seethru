@@ -59,6 +59,7 @@ private final class DisplayBackdrop {
     private var captureRect = CGRect.zero // CG coordinates of what the stream currently captures
     private var syncing = false
     private var syncAgain = false
+    private var lastStreamRestart = Date.distantPast
 
     init(displayID: CGDirectDisplayID, hub: BackdropHub) {
         self.displayID = displayID
@@ -87,8 +88,26 @@ private final class DisplayBackdrop {
                 try await s.startCapture()
                 stream = s
             } else if union != captureRect {
+                // Aim the stream at the new area, but keep cropping to what it really captures if that fails: a
+                // contentsRect computed for a rect the frame does not cover smears one edge across the whole panel.
+                let previous = captureRect
                 captureRect = union
-                try? await stream?.updateConfiguration(configuration())
+                do { try await stream?.updateConfiguration(configuration()) }
+                catch {
+                    captureRect = previous
+                    // The stream still captures the old area while the panels expect the new one, so rebuild it —
+                    // but not more than once a second, or a drag that keeps failing would churn a stream per frame.
+                    if Date().timeIntervalSince(lastStreamRestart) > 1 {
+                        lastStreamRestart = Date()
+                        if let s = stream { Task { try? await s.stopCapture() } }
+                        stream = nil
+                        // Nothing else would ask for a new stream until a cover moved.
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 300_000_000)
+                            try? await sync()
+                        }
+                    }
+                }
             }
         } while syncAgain
     }
@@ -144,6 +163,9 @@ private final class DisplayBackdrop {
         c.showsCursor = false
         c.queueDepth = 3
         c.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+        // Whatever is outside the display in `sourceRect`, and wherever a window is transparent, must stay clear:
+        // white filler here would show up as a white strip or a white window behind the transparent one.
+        StreamDefaults.keepAlpha(c)
         return c
     }
 }

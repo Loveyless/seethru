@@ -47,6 +47,18 @@ In-place details (`Mirror/InPlaceSession.swift`, `Mirror/BackdropCover.swift`, `
 - **Recovery.** If a capture stops on its own (display change, sleep) it is restarted; a session gives up only after repeated
   failures within a minute. A hidden or minimized window is looked up in the full window list (it is missing from the on-screen
   list but still exists); its captures are stopped until it is back.
+- **Captures that stop carrying the window.** ScreenCaptureKit can keep a stream alive while what it sends no longer contains
+  the window, so the overlay sits on a blank or white window until the capture is rebuilt — the manual workaround is "Reset all"
+  plus setting the opacity again. `FrameSampler` judges frames on the capture queue four times a second, never locking a surface
+  on the main thread, and tells one flat colour from a fully transparent frame (no window content at all: the panels step aside
+  instead of drawing a hole) and from content. `CaptureWatchdog` asks for a rebuild once frames have been flat for a second: the
+  panels hide, which unoccludes the window and is also what makes an app that stopped drawing repaint; the stream is recreated
+  from fresh shareable content; the panels come back as soon as frames show anything at all, flat or not. A rebuild that
+  produces no window content whatsoever leaves the panels off, so the real window shows instead of a hole, and counts against
+  the budget. A window that really is one colour is accepted after that first rebuild, so a blank page cannot make it blink, and
+  `recoveryBudget` stops a capture that keeps going flat. `FrameSink` only accepts frames from the stream it was told to expect,
+  so frames still in flight from a replaced capture cannot paint the blank picture back over the new one. In-place mode only:
+  a parked copy has no watchdog.
 - The panels never hide when Seethru is not the active app (`hidesOnDeactivate = false`, `canHide = false`).
 
 ## Safety

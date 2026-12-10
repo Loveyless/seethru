@@ -40,6 +40,11 @@ final class InPlaceSession: OverlaySession {
     private var configAgain = false
     private var lastHoles: [CGRect]?
     private var streamFailures: [Date] = []
+    private var watchdog = CaptureWatchdog()
+    /// The panels are hidden because the last frames carried no window content at all; the real window shows instead
+    /// of a hole through to the backdrop.
+    private var emptyCapture = false
+    private var emptyFrames = 0
 
     init(window: WindowInfo, alpha: Double, hub: BackdropHub, coordinator: StackCoordinator) {
         self.window = window
@@ -139,6 +144,7 @@ final class InPlaceSession: OverlaySession {
         }
         updateHoles(snap, index: i, ours: ours)
         if shown, !overlay.isVisible { showGroup() } // something hid the panels: put them back
+        if tickCount % 15 == 0 { checkCapture() }
     }
 
     /// Windows stacked above the original must stay visible, so cut them out of the panels.
@@ -157,6 +163,98 @@ final class InPlaceSession: OverlaySession {
         covers.forEach { $0.setHoles(holes) }
     }
 
+    // MARK: capture health
+
+    /// See `CaptureWatchdog`. Frames that no longer contain the window are what a user experiences as a window that
+    /// went blank or white until "Reset all" and setting the opacity again — so do the same thing automatically:
+    /// unocclude the window (which is also what makes an app that stopped drawing repaint), rebuild the capture, and
+    /// put the panels back as soon as frames show anything at all. A window that really is one colour keeps its
+    /// panels: the watchdog accepts the flat frame after the first rebuild and stays quiet until content appears.
+    /// A frame with no window content anywhere is never drawn — the panels step aside and the real window shows.
+    private func checkCapture() {
+        guard !ended, !suspended, !transitioning else { return }
+        let blank: Bool
+        switch sink.frameVerdict {
+        case .empty:
+            // No window content anywhere in the frame. Never draw that — it would be a hole through to the backdrop —
+            // and treat it like a flat frame, because a capture that needs rebuilding is what usually causes it.
+            emptyFrames += 1
+            if emptyFrames >= 3, !emptyCapture { // three samples, so one empty frame at stream start cannot hide it
+                emptyCapture = true
+                hideGroup()
+            }
+            blank = true
+        case .flat:
+            // A frame that reached us at all and has an opaque colour: the window is drawing, even if only one colour.
+            // Whatever the panels were waiting for, they can go back.
+            emptyFrames = 0
+            if emptyCapture { panelsBack() }
+            blank = true
+        case .content:
+            emptyFrames = 0
+            if emptyCapture { panelsBack() }
+            blank = false
+        case .unknown:
+            // Unreadable is not the same as blank: leave DRM and the like alone.
+            emptyFrames = 0
+            blank = false
+        case nil:
+            emptyFrames = 0
+            blank = sink.frameCount == 0 // nothing arrived at all is just as unusable
+        }
+        switch watchdog.observe(flat: blank, at: Date()) {
+        case .recover: Task { await rebuildCapture() }
+        case .idle: break
+        }
+    }
+
+    private func panelsBack() {
+        emptyCapture = false
+        lastHoles = nil // the panels are new to the screen again: let the next tick reapply the holes
+        showGroup()
+    }
+
+    /// The steps a manual reset takes: unocclude the window, stop the stream, take a fresh shareable window, start
+    /// again, wait for a frame that actually contains the window, and put the panels back when there is one.
+    private func rebuildCapture() async {
+        guard !ended, !suspended, !transitioning else { return }
+        transitioning = true
+        defer { transitioning = false }
+        hideGroup()
+        if let s = stream { try? await s.stopCapture() }
+        stream = nil
+        sink.clear()
+        emptyFrames = 0
+        // The window is on screen again now; give whatever draws it a moment to notice before capturing again.
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        var restarted = false
+        for _ in 0..<10 where !ended && !restarted {
+            do { try await startWindowStream(); restarted = true }
+            catch { try? await Task.sleep(nanoseconds: 100_000_000) }
+        }
+        guard restarted, !ended else {
+            if !ended { end(.captureFailed("the window could not be captured again")) }
+            return
+        }
+        for _ in 0..<80 where !ended && sink.frameVerdict != .content {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+        }
+        guard !ended else { return }
+        let verdict = sink.frameVerdict
+        if verdict == nil || verdict == .empty {
+            // The new capture shows no window at all, so there is nothing to put on screen: keep the panels out of the
+            // way and let the real window show. Counts as a failed rebuild, so the budget allows another try.
+            watchdog.recoveryFinished(stillFlat: false)
+            emptyCapture = true
+            return
+        }
+        // One flat colour is what a blank page looks like: accept it and stop rebuilding. A frame with content means
+        // the rebuild did its job.
+        watchdog.recoveryFinished(stillFlat: verdict == .flat)
+        panelsBack()
+    }
+
     // MARK: suspend / resume / recovery
 
     private func suspend() async {
@@ -166,8 +264,12 @@ final class InPlaceSession: OverlaySession {
         hideGroup()
         if let s = stream { try? await s.stopCapture() }
         stream = nil
+        sink.clear()
         covers.forEach { $0.stop() }
         covers.removeAll()
+        watchdog.reset()
+        emptyCapture = false
+        emptyFrames = 0
         transitioning = false
     }
 
@@ -186,9 +288,9 @@ final class InPlaceSession: OverlaySession {
         guard started, !ended else { nextResumeAttempt = Date().addingTimeInterval(1); return }
         await rebuildCovers()
         for _ in 0..<20 where !(sink.frameCount > 0 && covers.allSatisfy(\.hasFrames)) { try? await Task.sleep(nanoseconds: 25_000_000) }
-        lastHoles = nil
         suspended = false
-        showGroup()
+        watchdog.reset()
+        panelsBack()
     }
 
     /// The capture stopped on its own (display change, sleep, window server reset). Restart it instead of giving up,
@@ -213,12 +315,20 @@ final class InPlaceSession: OverlaySession {
         do { content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) }
         catch { throw BackendError.captureFailed(error.localizedDescription) }
         guard let scw = content.windows.first(where: { $0.windowID == window.id.number }) else { throw BackendError.windowNotFound }
-        sink.resetFrameCount()
-        let s = SCStream(filter: SCContentFilter(desktopIndependentWindow: scw), configuration: windowConfiguration(), delegate: sink)
+        sink.clear()
+        let s = SCStream(filter: SCContentFilter(desktopIndependentWindow: scw),
+                         configuration: windowConfiguration(), delegate: sink)
+        sink.expect(s)
         do {
             try s.addStreamOutput(sink, type: .screen, sampleHandlerQueue: DispatchQueue(label: "seethru.capture", qos: .userInteractive))
             try await s.startCapture()
         } catch { throw BackendError.captureFailed(error.localizedDescription) }
+        guard !ended else {
+            // The session was stopped while the stream was starting up: nothing else would ever stop it.
+            try? await s.stopCapture()
+            sink.clear()
+            throw BackendError.captureFailed("the window is no longer transparent")
+        }
         stream = s
     }
 
@@ -326,6 +436,12 @@ final class InPlaceSession: OverlaySession {
         c.queueDepth = 3
         c.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         c.ignoreShadowsSingleWindow = true
+        // Alpha is pinned rather than left to defaults, so no OS-side change can start backing the parts of a window
+        // that have not drawn with white and turn a repaint into a white block.
+        StreamDefaults.keepAlpha(c)
+        // The overlay is exactly the window's frame: stretch into it instead of letterboxing a mismatched aspect.
+        c.preservesAspectRatio = false
+        c.scalesToFit = true
         return c
     }
 }

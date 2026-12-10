@@ -61,6 +61,7 @@ final class MirrorSession: OverlaySession {
 
         buildPanel()
         let s = SCStream(filter: SCContentFilter(desktopIndependentWindow: scWindow), configuration: configuration(), delegate: sink)
+        sink.expect(s)
         sink.onStop = { [weak self] error in
             Task { @MainActor in self?.end(error.map { .captureFailed($0.localizedDescription) }) }
         }
@@ -282,6 +283,12 @@ final class MirrorSession: OverlaySession {
         c.queueDepth = 3
         c.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         c.ignoreShadowsSingleWindow = true
+        // Alpha is pinned rather than left to defaults: the overlay has to show what the window draws, including
+        // nothing where it has not drawn yet.
+        StreamDefaults.keepAlpha(c)
+        // The panel is exactly the window's frame; stretch into it instead of letterboxing a mismatched aspect.
+        c.preservesAspectRatio = false
+        c.scalesToFit = true
         return c
     }
 }
@@ -343,26 +350,62 @@ final class MirrorView: NSView {
 final class FrameSink: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let frames = OSAllocatedUnfairLock(initialState: 0)
     private let viewLock = OSAllocatedUnfairLock<NSView?>(initialState: nil)
+    private let verdictLock = OSAllocatedUnfairLock<FrameSampler.Verdict?>(initialState: nil)
+    private let sampledAt = OSAllocatedUnfairLock(initialState: Date.distantPast)
+    private let activeStream = OSAllocatedUnfairLock<ObjectIdentifier?>(initialState: nil)
     var onStop: (@Sendable (Error?) -> Void)?
 
     var frameCount: Int { frames.withLock { $0 } }
-    func resetFrameCount() { frames.withLock { $0 = 0 } }
     var view: NSView? {
         get { viewLock.withLock { $0 } }
         set { viewLock.withLock { $0 = newValue } }
     }
 
+    /// Verdict on the most recent frame, refreshed at most four times a second on the capture queue. Sampling here
+    /// and not on the main thread matters: locking a surface the GPU is writing can wait for the next frame.
+    var frameVerdict: FrameSampler.Verdict? { verdictLock.withLock { $0 } }
+
+    /// Only frames from this stream count: after a rebuild, frames still in flight from the old capture must not paint
+    /// the blank picture it was stuck on back over the new one — the layer keeps whatever surface it was handed last.
+    func expect(_ stream: SCStream) {
+        activeStream.withLock { $0 = ObjectIdentifier(stream) }
+    }
+
+    /// Forgets frames and verdicts, so a restart is not judged by what the previous stream sent.
+    func clear() {
+        frames.withLock { $0 = 0 }
+        verdictLock.withLock { $0 = nil }
+        sampledAt.withLock { $0 = .distantPast }
+        activeStream.withLock { $0 = nil }
+    }
+
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, sb.isValid,
+        let id = ObjectIdentifier(stream)
+        guard type == .screen, activeStream.withLock({ $0 == id }), sb.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let status = attachments.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sb),
               let surface = CVPixelBufferGetIOSurface(pixelBuffer)?.takeUnretainedValue() else { return }
         frames.withLock { $0 += 1 }
+        let now = Date()
+        let due = sampledAt.withLock { last -> Bool in
+            guard now.timeIntervalSince(last) >= 0.25 else { return false }
+            last = now
+            return true
+        }
+        if due {
+            let verdict = FrameSampler.verdict(of: surface)   // outside the lock: the surface is not Sendable
+            verdictLock.withLock { $0 = verdict }
+        }
         // Zero-copy: the IOSurface goes straight into the layer.
         nonisolated(unsafe) let s = surface
         DispatchQueue.main.async { [weak self] in self?.view?.layer?.contents = s }
     }
 
-    func stream(_ stream: SCStream, didStopWithError error: Error) { onStop?(error) }
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        // A capture we already replaced dying is not news: it would suspend a session that is doing fine.
+        let id = ObjectIdentifier(stream)
+        guard activeStream.withLock({ $0 == id }) else { return }
+        onStop?(error)
+    }
 }

@@ -39,6 +39,9 @@ Consequences you should know about:
 - Slight latency: the backdrop and the copy are a frame or two behind. When you click a window macOS raises it above the
   panels for a moment before Seethru puts them back (a brief flicker).
 - Some content (DRM video, secure fields) may not be captured. Full-screen windows are not supported.
+- A capture now and then stops carrying the window's content, and the window looks blank or white until the capture is rebuilt.
+  Seethru notices, unoccludes the window for a moment (which also makes an app that stopped drawing repaint) and rebuilds the
+  capture the way **Reset all** does. A window that really is one flat colour keeps its transparency.
 - Two transparent windows that overlap show each other opaque.
 - It relies on undocumented behaviour (`_AXUIElementGetWindow` for click-through / always-on-top), so **a macOS
   update can break it**. All of it is isolated in `Sources/PrivateAPI` and fails with a message, not a crash.
