@@ -37,10 +37,17 @@ In-place details (`Mirror/InPlaceSession.swift`, `Mirror/BackdropCover.swift`, `
   stacking (a click raises the window; at normal level that made the transparency vanish for a moment). Windows that really are
   above the original (another app's window, a popup) are cut out of the panels with a rounded-rect mask (`HoleMask`), computed
   from one window-list snapshot per tick. Tiny windows of the app itself (e.g. the traffic lights) are not cut out.
-- **One timer for everything.** `StackCoordinator` runs one 60 Hz timer and takes one `CGWindowList` snapshot per tick for all
+- **One timer for everything.** `StackCoordinator` runs one timer and takes one `CGWindowList` snapshot per tick for all
   sessions; it also reacts immediately to mouse clicks. (An earlier version had one timer and two list queries per session and
   re-ordered the panels 60 times a second per window, which was the main cost: WindowServer +25-30 points of one core with three
-  windows, +9 now.)
+  windows, +9 now.) The snapshot is the expensive part (~1.5 ms with 30 windows), so the timer only runs at 60 Hz while something
+  moves — a session reporting a moved or resized window, or a mouse button or drag — and at 10 Hz otherwise: 9% of a core
+  becomes 1.5%. A window that moves itself is noticed within 100 ms and followed at 60 Hz from then on.
+- **Frame rate follows the window.** ScreenCaptureKit keeps sending frames for a window that has not changed, and every frame
+  costs a layer assignment and a composite, so a still window is captured at 10 fps and a drawing one at 60. "Still" is decided
+  on the capture queue by comparing 256 samples with the previous frame: a blinking caret or a clock changes a sample or two and
+  does not count, real motion does. Any click, drag or scroll puts every session back to 60 fps *before* the frames arrive, so
+  nothing the user does starts at 10 fps. The shared display capture behind the panels still runs at 60 fps.
 - **Shared backdrop.** One display capture per display serves all backdrop panels on it: it covers the union of their
   rectangles, excludes all Seethru windows and all managed originals, and each panel shows its own crop via `contentsRect`.
   Known limit: two overlapping transparent windows see through each other's original.
@@ -59,6 +66,11 @@ In-place details (`Mirror/InPlaceSession.swift`, `Mirror/BackdropCover.swift`, `
   `recoveryBudget` stops a capture that keeps going flat. `FrameSink` only accepts frames from the stream it was told to expect,
   so frames still in flight from a replaced capture cannot paint the blank picture back over the new one. In-place mode only:
   a parked copy has no watchdog.
+- **Never lose the transparency quietly.** Every path that hides the panels is either temporary by design (a rebuild, a window
+  that is not on screen) or logged: a session that has no reason to be hidden puts its panels back, a rebuild that cannot start
+  a capture is retried instead of ending the session (four failures in a row is what ends it), and a capture that keeps coming
+  back empty is rebuilt again every 8 seconds rather than being accepted. All of it goes to `log show --predicate 'subsystem ==
+  "io.github.seethru"'`, so a report of "the transparency stopped working" can be traced instead of guessed at.
 - The panels never hide when Seethru is not the active app (`hidesOnDeactivate = false`, `canHide = false`).
 
 ## Safety

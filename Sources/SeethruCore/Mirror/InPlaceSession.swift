@@ -1,5 +1,6 @@
 @preconcurrency import ScreenCaptureKit
 import AppKit
+import os
 
 /// Default mode. The original window stays exactly where it is and keeps getting real clicks, scrolls and typing.
 /// Two click-through panels sit above it:
@@ -32,7 +33,6 @@ final class InPlaceSession: OverlaySession {
     private var transitioning = false
     private var ended = false
     private var nextResumeAttempt = Date.distantPast
-    private var tickCount = 0
     private var rebuilding = false
     private var syncing = false
     private var syncAgain = false
@@ -45,6 +45,23 @@ final class InPlaceSession: OverlaySession {
     /// of a hole through to the backdrop.
     private var emptyCapture = false
     private var emptyFrames = 0
+    /// When the frames first had no window content, so a capture that never recovers is rebuilt again instead of
+    /// leaving the window looking opaque forever.
+    private var emptySince: Date?
+    /// Rebuilds that could not start a capture at all. Ends the session only after a few, so a transient failure
+    /// (a Space switch, a display change) does not throw the transparency away.
+    private var captureFailures = 0
+    private var lastCaptureCheck = Date.distantPast
+    private var lastExistenceCheck = Date.distantPast
+    /// Which display the panels are on, so a move to a screen with another scale re-sizes the capture. Compared by
+    /// display ID: `NSScreen` objects are not guaranteed to be the same instance from one call to the next.
+    private var lastDisplayID: CGDirectDisplayID?
+    /// The window capture runs at 60 fps while the window draws and at 10 fps once it has been still for a while:
+    /// ScreenCaptureKit keeps sending frames for a window that has not changed, and each one costs a layer assignment
+    /// and a composite. Any change, or any input from the user, puts it back to full rate.
+    private var slowCapture = false
+    private var lastRateChange = Date.distantPast
+    private let log = Logger(subsystem: "io.github.seethru", category: "session")
 
     init(window: WindowInfo, alpha: Double, hub: BackdropHub, coordinator: StackCoordinator) {
         self.window = window
@@ -109,42 +126,89 @@ final class InPlaceSession: OverlaySession {
 
     private func end(_ error: BackendError?) {
         guard !ended else { return }
+        log.notice("session ended: \(error?.localizedDescription ?? "the window is gone", privacy: .public)")
         stop()
         onEnded?(window.id, error)
     }
 
     // MARK: per-frame work (called by the coordinator)
 
-    func tick(_ snap: WindowGeometry.Snapshot, ours: Set<UInt32>) {
-        guard !ended, !transitioning else { return }
-        tickCount += 1
+    /// Returns true when the window moved or resized, so the coordinator can keep polling at full rate for a moment.
+    func tick(_ snap: WindowGeometry.Snapshot, ours: Set<UInt32>) -> Bool {
+        guard !ended, !transitioning else { return false }
+        let now = Date()
         guard let i = snap.index[window.id.number] else {
             // Not on screen: minimized, hidden app, another Space, or closed. The full-list lookup is slower, so
-            // while suspended it runs at 6 Hz.
+            // while suspended it runs about once a second.
             if !suspended {
                 if WindowGeometry.state(of: window.id.number) == nil { end(nil) } else { Task { await suspend() } }
-            } else if tickCount % 10 == 0, WindowGeometry.state(of: window.id.number) == nil {
-                end(nil)
+            } else if now.timeIntervalSince(lastExistenceCheck) > 1 {
+                lastExistenceCheck = now
+                if WindowGeometry.state(of: window.id.number) == nil { end(nil) }
             }
-            return
+            return false
         }
         let entry = snap.entries[i]
         if suspended {
             frame = entry.bounds
             Task { await resume() }
-            return
+            return false
         }
+        var moved = false
         if entry.bounds != frame {
+            let resized = entry.bounds.size != frame.size
+            let otherScreen = overlay.screen?.displayID != lastDisplayID
             frame = entry.bounds
             overlay.setFrame(ScreenGeometry.appKitFrame(fromCG: frame), display: false)
             overlayView.frame = NSRect(origin: .zero, size: frame.size)
             lastHoles = nil
-            scheduleWindowConfig()
+            // The capture is sized in pixels, so moving a window does not need a new stream configuration — only a
+            // resize does, or a move to a screen with another scale. Reconfiguring on every drag frame is expensive.
+            if resized || otherScreen { scheduleWindowConfig() }
             scheduleSync()
+            moved = true
         }
+        lastDisplayID = overlay.screen?.displayID
         updateHoles(snap, index: i, ours: ours)
         if shown, !overlay.isVisible { showGroup() } // something hid the panels: put them back
-        if tickCount % 15 == 0 { checkCapture() }
+        if !shown, !emptyCapture { // hidden without a reason: the transparency would silently look like none
+            log.notice("panels were hidden with nothing to explain it; putting them back")
+            panelsBack()
+        }
+        if now.timeIntervalSince(lastCaptureCheck) >= 0.25 {
+            lastCaptureCheck = now
+            checkCapture()
+            updateCaptureRate(now)
+        }
+        return moved
+    }
+
+    /// The user did something (click, drag, scroll): whatever they are about to see has to be at full rate now, not
+    /// after the next sample notices the window changing.
+    func noteUserActivity() {
+        guard slowCapture else { return }
+        slowCapture = false
+        lastRateChange = Date()
+        scheduleWindowConfig()
+        log.debug("input; capture rate back to 60 fps")
+    }
+
+    /// Slow is cautious (two seconds of stillness, and at most once every three seconds), fast is immediate: a video
+    /// that starts must not be shown at 10 fps for a moment. Reconfiguring the stream costs a frame, so it is worth
+    /// being slow about going slow.
+    private func updateCaptureRate(_ now: Date) {
+        let still = now.timeIntervalSince(sink.frameChangedAt) > 2
+        if still {
+            guard !slowCapture, now.timeIntervalSince(lastRateChange) > 3 else { return }
+            slowCapture = true
+            log.debug("window has been still; capturing at 10 fps")
+        } else {
+            guard slowCapture else { return }
+            slowCapture = false
+            log.debug("window is drawing; capturing at 60 fps")
+        }
+        lastRateChange = now
+        scheduleWindowConfig()
     }
 
     /// Windows stacked above the original must stay visible, so cut them out of the panels.
@@ -173,43 +237,59 @@ final class InPlaceSession: OverlaySession {
     /// A frame with no window content anywhere is never drawn — the panels step aside and the real window shows.
     private func checkCapture() {
         guard !ended, !suspended, !transitioning else { return }
+        let now = Date()
         let blank: Bool
         switch sink.frameVerdict {
         case .empty:
             // No window content anywhere in the frame. Never draw that — it would be a hole through to the backdrop —
             // and treat it like a flat frame, because a capture that needs rebuilding is what usually causes it.
             emptyFrames += 1
+            if emptySince == nil { emptySince = now }
             if emptyFrames >= 3, !emptyCapture { // three samples, so one empty frame at stream start cannot hide it
                 emptyCapture = true
                 hideGroup()
+                log.notice("no window content in the capture; panels hidden")
+            }
+            // A capture that keeps coming back empty would leave the window looking opaque for good, because the
+            // watchdog accepts a state it cannot improve. Try again from scratch every few seconds instead.
+            if let since = emptySince, now.timeIntervalSince(since) > 8 {
+                emptySince = now
+                log.notice("still no window content after 8s; rebuilding the capture again")
+                watchdog.reset()
+                Task { await rebuildCapture() }
             }
             blank = true
         case .flat:
             // A frame that reached us at all and has an opaque colour: the window is drawing, even if only one colour.
             // Whatever the panels were waiting for, they can go back.
             emptyFrames = 0
+            emptySince = nil
             if emptyCapture { panelsBack() }
             blank = true
         case .content:
             emptyFrames = 0
+            emptySince = nil
             if emptyCapture { panelsBack() }
             blank = false
         case .unknown:
             // Unreadable is not the same as blank: leave DRM and the like alone.
             emptyFrames = 0
+            emptySince = nil
             blank = false
         case nil:
             emptyFrames = 0
             blank = sink.frameCount == 0 // nothing arrived at all is just as unusable
         }
-        switch watchdog.observe(flat: blank, at: Date()) {
+        switch watchdog.observe(flat: blank, at: now) {
         case .recover: Task { await rebuildCapture() }
         case .idle: break
         }
     }
 
     private func panelsBack() {
+        if emptyCapture { log.notice("panels back: the capture has content again") }
         emptyCapture = false
+        emptySince = nil
         lastHoles = nil // the panels are new to the screen again: let the next tick reapply the holes
         showGroup()
     }
@@ -220,6 +300,7 @@ final class InPlaceSession: OverlaySession {
         guard !ended, !suspended, !transitioning else { return }
         transitioning = true
         defer { transitioning = false }
+        log.notice("rebuilding the window capture")
         hideGroup()
         if let s = stream { try? await s.stopCapture() }
         stream = nil
@@ -234,9 +315,18 @@ final class InPlaceSession: OverlaySession {
             catch { try? await Task.sleep(nanoseconds: 100_000_000) }
         }
         guard restarted, !ended else {
-            if !ended { end(.captureFailed("the window could not be captured again")) }
+            guard !ended else { return }
+            // Do not throw the transparency away for one failed restart: leave the panels off (the window looks
+            // normal), let the watchdog ask again, and give up only when this keeps happening.
+            captureFailures += 1
+            log.error("could not start the capture again (attempt \(self.captureFailures))")
+            emptyCapture = true
+            emptySince = Date()
+            watchdog.reset()
+            if captureFailures >= 4 { end(.captureFailed("the window could not be captured again")) }
             return
         }
+        captureFailures = 0
         for _ in 0..<80 where !ended && sink.frameVerdict != .content {
             try? await Task.sleep(nanoseconds: 25_000_000)
         }
@@ -245,8 +335,10 @@ final class InPlaceSession: OverlaySession {
         if verdict == nil || verdict == .empty {
             // The new capture shows no window at all, so there is nothing to put on screen: keep the panels out of the
             // way and let the real window show. Counts as a failed rebuild, so the budget allows another try.
+            log.notice("rebuilt capture has no window content either")
             watchdog.recoveryFinished(stillFlat: false)
             emptyCapture = true
+            emptySince = Date()
             return
         }
         // One flat colour is what a blank page looks like: accept it and stop rebuilding. A frame with content means
@@ -259,6 +351,7 @@ final class InPlaceSession: OverlaySession {
 
     private func suspend() async {
         guard !suspended, !transitioning, !ended else { return }
+        log.notice("window is not on screen; captures stopped")
         transitioning = true
         suspended = true
         hideGroup()
@@ -270,6 +363,7 @@ final class InPlaceSession: OverlaySession {
         watchdog.reset()
         emptyCapture = false
         emptyFrames = 0
+        emptySince = nil
         transitioning = false
     }
 
@@ -285,12 +379,18 @@ final class InPlaceSession: OverlaySession {
         for _ in 0..<15 where !started && !ended {
             do { try await startWindowStream(); started = true } catch { try? await Task.sleep(nanoseconds: 100_000_000) }
         }
-        guard started, !ended else { nextResumeAttempt = Date().addingTimeInterval(1); return }
+        guard started, !ended else {
+            nextResumeAttempt = Date().addingTimeInterval(1)
+            log.error("window is on screen again but cannot be captured yet")
+            return
+        }
         await rebuildCovers()
         for _ in 0..<20 where !(sink.frameCount > 0 && covers.allSatisfy(\.hasFrames)) { try? await Task.sleep(nanoseconds: 25_000_000) }
         suspended = false
         watchdog.reset()
+        captureFailures = 0
         panelsBack()
+        log.notice("window is back on screen; captures running again")
     }
 
     /// The capture stopped on its own (display change, sleep, window server reset). Restart it instead of giving up,
@@ -299,6 +399,7 @@ final class InPlaceSession: OverlaySession {
         guard !ended, !suspended, !transitioning else { return }
         let now = Date()
         streamFailures = streamFailures.filter { now.timeIntervalSince($0) < 60 } + [now]
+        log.error("capture stopped on its own: \(error?.localizedDescription ?? "no error", privacy: .public)")
         if streamFailures.count > 6 {
             end(.captureFailed(error?.localizedDescription ?? "capture keeps stopping"))
             return
@@ -434,7 +535,8 @@ final class InPlaceSession: OverlaySession {
         c.pixelFormat = kCVPixelFormatType_32BGRA
         c.showsCursor = false
         c.queueDepth = 3
-        c.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+        // A still window does not need 60 frames a second; see `slowCapture`.
+        c.minimumFrameInterval = CMTime(value: 1, timescale: slowCapture ? 10 : 60)
         c.ignoreShadowsSingleWindow = true
         // Alpha is pinned rather than left to defaults, so no OS-side change can start backing the parts of a window
         // that have not drawn with white and turn a repaint into a white block.

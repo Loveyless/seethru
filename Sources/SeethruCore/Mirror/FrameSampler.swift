@@ -37,8 +37,33 @@ enum FrameSampler {
         return first.a <= 2 ? .empty : .flat
     }
 
-    static func verdict(of surface: IOSurface, grid: Int = 16) -> Verdict {
-        verdict(samples(of: surface, grid: grid))
+    /// Whether the two frames differ in more than a couple of samples.
+    ///
+    /// Almost every window has something that changes on its own — a blinking caret, a clock, a spinner — and treating
+    /// that as "the window is drawing" would keep the capture at 60 frames a second for a window nobody is touching. A
+    /// handful of changed samples out of `grid * grid` is that kind of noise; anything more is real motion.
+    static func isSignificantChange(from old: [Sample], to new: [Sample], tolerance: Int = 4) -> Bool {
+        guard old.count == new.count, !old.isEmpty else { return true }
+        var changed = 0
+        for i in old.indices {
+            let a = old[i], b = new[i]
+            if abs(Int(a.r) - Int(b.r)) > tolerance || abs(Int(a.g) - Int(b.g)) > tolerance
+                || abs(Int(a.b) - Int(b.b)) > tolerance || abs(Int(a.a) - Int(b.a)) > tolerance {
+                changed += 1
+            }
+        }
+        return changed > max(1, old.count / 50) // more than 2% of the samples
+    }
+
+    struct Reading: Equatable {
+        var verdict: Verdict
+        var samples: [Sample]
+    }
+
+    static func read(of surface: IOSurface, grid: Int = 16) -> Reading? {
+        let s = samples(of: surface, grid: grid)
+        guard !s.isEmpty else { return nil }
+        return Reading(verdict: verdict(s), samples: s)
     }
 
     /// `grid` x `grid` samples of the surface, in BGRA order as ScreenCaptureKit writes it.

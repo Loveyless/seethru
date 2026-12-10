@@ -35,4 +35,19 @@ import Testing
         #expect(FrameSampler.verdict([]) == .unknown)
         #expect(FrameSampler.verdict([]) != .flat)
     }
+
+    @Test func aBlinkingCaretIsNotMovement() {
+        // This is how a still window is told from a moving one, to drop its capture from 60 fps to 10: a caret or a
+        // clock changes a sample or two, real motion changes the frame.
+        let frame = Array(repeating: sample(255, 255, 255), count: 256)
+        #expect(!FrameSampler.isSignificantChange(from: frame, to: frame))
+        var withCaret = frame
+        withCaret[17] = sample(0, 0, 0)
+        #expect(!FrameSampler.isSignificantChange(from: frame, to: withCaret))
+        var scrolled = frame
+        for i in stride(from: 0, to: 256, by: 2) { scrolled[i] = sample(20, 20, 20) }
+        #expect(FrameSampler.isSignificantChange(from: frame, to: scrolled))
+        // Nothing to compare against yet: treat it as motion, so the first frame after a restart is drawn at full rate.
+        #expect(FrameSampler.isSignificantChange(from: [], to: frame))
+    }
 }

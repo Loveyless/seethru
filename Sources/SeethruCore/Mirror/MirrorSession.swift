@@ -353,6 +353,8 @@ final class FrameSink: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     private let verdictLock = OSAllocatedUnfairLock<FrameSampler.Verdict?>(initialState: nil)
     private let sampledAt = OSAllocatedUnfairLock(initialState: Date.distantPast)
     private let activeStream = OSAllocatedUnfairLock<ObjectIdentifier?>(initialState: nil)
+    private let changedAt = OSAllocatedUnfairLock(initialState: Date())
+    private let previousSamples = OSAllocatedUnfairLock<[FrameSampler.Sample]>(initialState: [])
     var onStop: (@Sendable (Error?) -> Void)?
 
     var frameCount: Int { frames.withLock { $0 } }
@@ -364,6 +366,10 @@ final class FrameSink: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
     /// Verdict on the most recent frame, refreshed at most four times a second on the capture queue. Sampling here
     /// and not on the main thread matters: locking a surface the GPU is writing can wait for the next frame.
     var frameVerdict: FrameSampler.Verdict? { verdictLock.withLock { $0 } }
+
+    /// When the sampled frame last looked different from the one before it. A window that has not changed for a while
+    /// does not need 60 frames a second, and every frame costs a layer assignment and a composite.
+    var frameChangedAt: Date { changedAt.withLock { $0 } }
 
     /// Only frames from this stream count: after a rebuild, frames still in flight from the old capture must not paint
     /// the blank picture it was stuck on back over the new one — the layer keeps whatever surface it was handed last.
@@ -377,6 +383,8 @@ final class FrameSink: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
         verdictLock.withLock { $0 = nil }
         sampledAt.withLock { $0 = .distantPast }
         activeStream.withLock { $0 = nil }
+        changedAt.withLock { $0 = Date() } // a fresh stream counts as a change: stay at full rate for a moment
+        previousSamples.withLock { $0 = [] }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -393,9 +401,13 @@ final class FrameSink: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Se
             last = now
             return true
         }
-        if due {
-            let verdict = FrameSampler.verdict(of: surface)   // outside the lock: the surface is not Sendable
-            verdictLock.withLock { $0 = verdict }
+        if due, let reading = FrameSampler.read(of: surface) { // outside the lock: the surface is not Sendable
+            let significant = previousSamples.withLock { previous -> Bool in
+                defer { previous = reading.samples }
+                return FrameSampler.isSignificantChange(from: previous, to: reading.samples)
+            }
+            if significant { changedAt.withLock { $0 = now } }
+            verdictLock.withLock { $0 = reading.verdict }
         }
         // Zero-copy: the IOSurface goes straight into the layer.
         nonisolated(unsafe) let s = surface

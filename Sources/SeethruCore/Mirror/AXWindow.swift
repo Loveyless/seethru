@@ -80,6 +80,14 @@ enum ScreenGeometry {
     }
 }
 
+extension NSScreen {
+    /// The display this screen is. Two `NSScreen` values are not guaranteed to be the same instance from one call to the
+    /// next, so screens are compared by this and not by identity.
+    var displayID: CGDirectDisplayID? {
+        deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+    }
+}
+
 private extension CGRect {
     var area: CGFloat { isNull ? 0 : width * height }
 }
