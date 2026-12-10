@@ -64,8 +64,14 @@ Build it yourself (Command Line Tools are enough, Xcode is not required):
 
 ```bash
 scripts/run.sh        # build and launch
+scripts/test.sh       # unit tests
 scripts/package.sh    # dist/Seethru-<version>.dmg and .zip
 ```
+
+The scripts pick an SDK for you (`scripts/lib/sdk.sh`). The macOS 27 SDK turns the SwiftUI property wrappers into macros
+implemented by a plugin that only Xcode ships, so with the Command Line Tools alone that SDK cannot compile the app or run
+the tests; the scripts fall back to the newest SDK installed beside it (26.x here), which still declares them as property
+wrappers. Set `SDK=/path/to/MacOSX.sdk` to override. With Xcode installed nothing is overridden.
 
 Permissions follow the code signature. Ad-hoc builds are pinned to the bundle id, so grants survive rebuilds. With a real
 certificate use `SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" scripts/package.sh`.

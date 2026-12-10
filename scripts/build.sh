@@ -7,15 +7,18 @@
 #                   (e.g. "Developer ID Application: Your Name (TEAMID)") for releases when you have one.
 #   CONFIG          release (default) or debug
 #   ARCHS           e.g. "arm64 x86_64" for a universal build (default: this machine)
+#   SDK             override the SDK; see scripts/lib/sdk.sh for why one is picked for you
 set -euo pipefail
 cd "$(dirname "$0")/.."
 CONFIG="${CONFIG:-release}"
 IDENTITY="${SIGN_IDENTITY:--}"
 ARCH_ARGS=()
 for a in ${ARCHS:-}; do ARCH_ARGS+=(--arch "$a"); done
+# shellcheck source=lib/sdk.sh
+source "$(dirname "$0")/lib/sdk.sh"
 
-swift build -c "$CONFIG" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"}
-BIN="$(swift build -c "$CONFIG" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} --show-bin-path)/Seethru"
+swift build -c "$CONFIG" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} ${SDK_FLAGS[@]+"${SDK_FLAGS[@]}"}
+BIN="$(swift build -c "$CONFIG" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} ${SDK_FLAGS[@]+"${SDK_FLAGS[@]}"} --show-bin-path)/Seethru"
 
 APP="build/Seethru.app"
 rm -rf "$APP"
