@@ -47,7 +47,8 @@ In-place details (`Mirror/InPlaceSession.swift`, `Mirror/BackdropCover.swift`, `
   costs a layer assignment and a composite, so a still window is captured at 10 fps and a drawing one at 60. "Still" is decided
   on the capture queue by comparing 256 samples with the previous frame: a blinking caret or a clock changes a sample or two and
   does not count, real motion does. Any click, drag or scroll puts every session back to 60 fps *before* the frames arrive, so
-  nothing the user does starts at 10 fps. The shared display capture behind the panels still runs at 60 fps.
+  nothing the user does starts at 10 fps. The shared display capture behind the panels uses the same sampler and rate controller,
+  dropping to 10 fps while the background is still and waking to 60 fps on motion, input, or cover movement.
 - **Shared backdrop.** One display capture per display serves all backdrop panels on it: it covers the union of their
   rectangles, excludes all Seethru windows and all managed originals, and each panel shows its own crop via `contentsRect`.
   Known limit: two overlapping transparent windows see through each other's original.
@@ -84,4 +85,4 @@ In-place details (`Mirror/InPlaceSession.swift`, `Mirror/BackdropCover.swift`, `
 ## Persistence
 
 `~/Library/Application Support/Seethru/rules.json` (versioned, atomic writes, migrated by `RulesMigrator`; an unreadable or
-newer file is moved to `rules.json.bak`, never overwritten) and `hidden-windows.json`. The backend choice is in `UserDefaults`.
+newer file is moved to `rules.json.bak`, never overwritten), `hotkeys.json` (custom global shortcuts), and `hidden-windows.json`. The backend choice is in `UserDefaults`.

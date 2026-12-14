@@ -13,30 +13,49 @@ public final class AppModel {
     public private(set) var permissions = PermissionStatus(accessibility: false, screenRecording: false)
     public private(set) var lastError: String?
     public private(set) var rules = RulesFile()
+    public private(set) var hotKeys: [HotKeyBinding] = HotKeyBinding.defaults
     public private(set) var failedHotKeys: [HotKeyAction] = []
     public private(set) var recoveredWindows = 0
 
     public var activeCount: Int { opacities.count }
     public var capabilities: BackendCapabilities { backend.capabilities }
     public var missingPermissions: [PermissionKind] { backend.requiredPermissions.filter { !permissions.isGranted($0) } }
+    public var hasCustomHotKeys: Bool { hotKeys != HotKeyBinding.defaults }
 
     // MARK: collaborators
     @ObservationIgnored private let windows: any WindowListing
     @ObservationIgnored private let store: RulesStore
     @ObservationIgnored private let backend: any OpacityBackend
+    @ObservationIgnored private let hotKeyStore: HotKeyStore
+    @ObservationIgnored private let hotKeyRegistrar: any HotKeyRegistering
+    @ObservationIgnored private let permissionProvider: @Sendable () -> PermissionStatus
     @ObservationIgnored private var snapshot: [WindowInfo] = []
     @ObservationIgnored private var knownManaged: [WindowID: WindowInfo] = [:]
     @ObservationIgnored private var handled: Set<WindowID> = []
     @ObservationIgnored private var timer: Timer?
-    @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    @ObservationIgnored private var workspaceObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var appObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var pendingRuleSave: Task<Void, Never>?
+    @ObservationIgnored private let ruleSaveDelayNanoseconds: UInt64
+    @ObservationIgnored private var hotKeysStarted = false
+    @ObservationIgnored private var isRecordingHotKey = false
 
     public init(windows: any WindowListing = CGWindowService(),
                 store: RulesStore = RulesStore(),
-                backend: any OpacityBackend = MirrorBackend()) {
+                backend: any OpacityBackend = MirrorBackend(),
+                hotKeyStore: HotKeyStore = HotKeyStore(),
+                hotKeyRegistrar: any HotKeyRegistering = HotKeyCenter.shared,
+                permissionProvider: @escaping @Sendable () -> PermissionStatus = Permissions.current,
+                ruleSaveDebounce: TimeInterval = 0.35) {
         self.windows = windows
         self.store = store
         self.backend = backend
+        self.hotKeyStore = hotKeyStore
+        self.hotKeyRegistrar = hotKeyRegistrar
+        self.permissionProvider = permissionProvider
+        self.ruleSaveDelayNanoseconds = UInt64(max(0, ruleSaveDebounce) * 1_000_000_000)
         self.rules = store.file
+        self.hotKeys = hotKeyStore.bindings
         wire(backend)
     }
 
@@ -45,9 +64,12 @@ public final class AppModel {
     public func start() {
         if let e = store.load() { lastError = e.localizedDescription }
         rules = store.file
+        hotKeyStore.load()
+        hotKeys = hotKeyStore.bindings
         recoveredWindows = MirrorBackend.recoverHiddenWindows()
-        let failed = HotKeyCenter.shared.register { [weak self] in self?.handle($0) }
-        failedHotKeys = failed
+        hotKeysStarted = true
+        registerHotKeys()
+        refreshPermissions()
         refresh()
         let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
@@ -58,33 +80,63 @@ public final class AppModel {
         let ws = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
                      NSWorkspace.didActivateApplicationNotification] {
-            observers.append(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            workspaceObservers.append(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.refresh() }
             })
         }
-        observers.append(ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+        workspaceObservers.append(ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.reapplyAfterWake() }
+        })
+        appObservers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshPermissions() }
+        })
+        appObservers.append(NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
         })
     }
 
     /// Put every window back. Called on quit, on SIGTERM/SIGINT and from "Reset all".
     public func shutdown() {
+        flushPendingRuleSave()
         timer?.invalidate()
+        timer = nil
+        let ws = NSWorkspace.shared.notificationCenter
+        workspaceObservers.forEach { ws.removeObserver($0) }
+        workspaceObservers.removeAll()
+        appObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        appObservers.removeAll()
         backend.restoreAll()
-        HotKeyCenter.shared.unregisterAll()
+        hotKeysStarted = false
+        hotKeyRegistrar.unregisterAll()
     }
 
     // MARK: refresh
 
+    /// Re-reads macOS TCC permission status on demand (launch, popover open, app activation, wake, permission error).
+    public func refreshPermissions() {
+        let next = permissionProvider()
+        if next != permissions { permissions = next }
+    }
+
     public func refresh() {
-        permissions = Permissions.current()
+        // Avoid per-second TCC IPC once both permissions are granted; keep polling only while onboarding/missing.
+        if !permissions.allGranted { refreshPermissions() }
         snapshot = windows.snapshot()
         for w in snapshot where opacities[w.id] != nil { knownManaged[w.id] = w }
 
-        // Managed windows that left the on-screen list may just be parked off-screen by the backend.
+        // Managed windows that left the on-screen list may just be parked off-screen or on another Space.
         let present = Set(snapshot.map(\.id))
         for id in opacities.keys where !present.contains(id) && !windows.windowExists(id) { forget(id) }
-        handled.formIntersection(present.union(opacities.keys))
+        // Keep manual resets remembered while a window is simply on another Space or minimized.
+        handled = handled.filter { present.contains($0) || opacities[$0] != nil || windows.windowExists($0) }
 
         let hiddenManaged = opacities.keys.filter { !present.contains($0) }.compactMap { knownManaged[$0] }
         let next = WindowFilter.group(snapshot + hiddenManaged)
@@ -112,7 +164,7 @@ public final class AppModel {
         for w in group.windows { setOpacity(w, value) }
         if var rule = rule(for: group) {
             rule.opacity = OpacityStepper.clamp(value)
-            updateRule(rule)
+            updateRule(rule, debounced: true)
         }
     }
 
@@ -173,14 +225,110 @@ public final class AppModel {
         commitRules()
     }
 
-    private func updateRule(_ rule: AppRule) {
+    /// Updates a saved rule directly from Settings (debounced during opacity scrubbing, immediate for toggles).
+    public func updateRememberedRule(_ rule: AppRule, debounced: Bool = false) {
+        var clamped = rule
+        clamped.opacity = OpacityStepper.clamp(rule.opacity)
+        updateRule(clamped, debounced: debounced)
+    }
+
+    // MARK: hotkeys
+
+    public func hotKey(for action: HotKeyAction) -> HotKeyBinding {
+        hotKeys.first { $0.action == action } ?? HotKeyBinding.defaultBinding(for: action)
+    }
+
+    public func isDefaultHotKey(_ action: HotKeyAction) -> Bool {
+        hotKey(for: action) == HotKeyBinding.defaultBinding(for: action)
+    }
+
+    /// Temporarily pauses global Carbon hotkeys while the Settings shortcut recorder listens for a keypress.
+    public func setHotKeyRecording(_ recording: Bool) {
+        isRecordingHotKey = recording
+        if recording {
+            hotKeyRegistrar.unregisterAll()
+        } else if hotKeysStarted {
+            registerHotKeys()
+        }
+    }
+
+    @discardableResult
+    public func setHotKey(action: HotKeyAction, keyCode: UInt32, modifiers: UInt32) -> HotKeyValidationError? {
+        let candidate = HotKeyBinding(
+            action: action,
+            keyCode: keyCode,
+            modifiers: modifiers,
+            display: HotKeyBinding.formatDisplay(keyCode: keyCode, modifiers: modifiers)
+        )
+        do {
+            try hotKeyStore.set(candidate)
+            hotKeys = hotKeyStore.bindings
+            if hotKeysStarted && !isRecordingHotKey { registerHotKeys() }
+            return nil
+        } catch let validation as HotKeyValidationError {
+            return validation
+        } catch {
+            lastError = "Could not save shortcuts: \(error.localizedDescription)"
+            return nil
+        }
+    }
+
+    public func resetHotKey(_ action: HotKeyAction) {
+        do { try hotKeyStore.reset(action) } catch { lastError = "Could not save shortcuts: \(error.localizedDescription)" }
+        hotKeys = hotKeyStore.bindings
+        if hotKeysStarted && !isRecordingHotKey { registerHotKeys() }
+    }
+
+    public func resetAllHotKeys() {
+        do { try hotKeyStore.resetAll() } catch { lastError = "Could not save shortcuts: \(error.localizedDescription)" }
+        hotKeys = hotKeyStore.bindings
+        if hotKeysStarted && !isRecordingHotKey { registerHotKeys() }
+    }
+
+    private func registerHotKeys() {
+        let effective = HotKeyBinding.effectiveBindings(from: hotKeys)
+        failedHotKeys = hotKeyRegistrar.register(effective) { [weak self] in self?.handle($0) }
+    }
+
+    private func updateRule(_ rule: AppRule, debounced: Bool = false) {
         store.upsert(rule)
-        commitRules()
+        rules = store.file
+        if debounced {
+            scheduleRuleSave()
+        } else {
+            commitRules()
+        }
+    }
+
+    private func scheduleRuleSave() {
+        pendingRuleSave?.cancel()
+        let delay = ruleSaveDelayNanoseconds
+        pendingRuleSave = Task { @MainActor [weak self] in
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay)
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.pendingRuleSave = nil
+            self.writeRulesToDisk()
+        }
+    }
+
+    private func flushPendingRuleSave() {
+        guard let pending = pendingRuleSave else { return }
+        pending.cancel()
+        pendingRuleSave = nil
+        writeRulesToDisk()
     }
 
     private func commitRules() {
-        do { try store.save() } catch { lastError = "Could not save rules: \(error.localizedDescription)" }
+        pendingRuleSave?.cancel()
+        pendingRuleSave = nil
+        writeRulesToDisk()
         rules = store.file
+    }
+
+    private func writeRulesToDisk() {
+        do { try store.save() } catch { lastError = "Could not save rules: \(error.localizedDescription)" }
     }
 
     // MARK: hotkeys
@@ -244,6 +392,7 @@ public final class AppModel {
             } catch {
                 forget(w.id)
                 backend.restore(w.id)
+                if case .permissionMissing = error as? BackendError { refreshPermissions() }
                 lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             }
         }
@@ -259,11 +408,13 @@ public final class AppModel {
         b.onWindowLost = { [weak self] id, error in
             guard let self else { return }
             self.forget(id)
+            if case .permissionMissing = error { self.refreshPermissions() }
             if let error { self.lastError = error.errorDescription }
         }
     }
 
     private func reapplyAfterWake() {
+        refreshPermissions()
         let infos = opacities.keys.compactMap { info(for: $0) }
         backend.restoreAll()
         Task { @MainActor in

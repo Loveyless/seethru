@@ -21,17 +21,29 @@ final class FakeBackend: OpacityBackend {
 
 final class FakeWindows: WindowListing, @unchecked Sendable {
     var list: [WindowInfo] = []
+    /// Windows that exist on another Space or are minimized (absent from `list`, still returned by `windowExists`).
+    var offScreenIDs: Set<WindowID> = []
     func snapshot() -> [WindowInfo] { list }
-    func windowExists(_ id: WindowID) -> Bool { list.contains { $0.id == id } }
+    func windowExists(_ id: WindowID) -> Bool { list.contains { $0.id == id } || offScreenIDs.contains(id) }
 }
 
 @MainActor
-private func makeModel(windows: FakeWindows, backend: FakeBackend, rules: RulesFile = RulesFile()) -> AppModel {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("seethru-m-\(UUID().uuidString)/rules.json")
+private func makeModel(
+    windows: FakeWindows,
+    backend: FakeBackend,
+    rules: RulesFile = RulesFile(),
+    rulesURL: URL? = nil,
+    ruleSaveDebounce: TimeInterval = 0.05,
+    permissionProvider: @escaping @Sendable () -> PermissionStatus = {
+        PermissionStatus(accessibility: true, screenRecording: true)
+    }
+) -> AppModel {
+    let url = rulesURL ?? FileManager.default.temporaryDirectory.appendingPathComponent("seethru-m-\(UUID().uuidString)/rules.json")
     let store = RulesStore(url: url)
     rules.rules.forEach(store.upsert)
     rules.excluded.forEach(store.exclude)
-    let m = AppModel(windows: windows, store: store, backend: backend)
+    let m = AppModel(windows: windows, store: store, backend: backend,
+                     permissionProvider: permissionProvider, ruleSaveDebounce: ruleSaveDebounce)
     return m
 }
 
@@ -76,6 +88,28 @@ private func settle() async { try? await Task.sleep(nanoseconds: 60_000_000) }
         m.refresh(); await settle()
         #expect(backend.applied[ws.list[0].id] == 0.4)
         m.reset(ws.list[0].id) // user override must stick across refreshes
+        m.refresh(); await settle()
+        #expect(backend.applied.isEmpty)
+    }
+
+    @Test func manualResetSticksAcrossSpaceSwitch() async {
+        let ws = FakeWindows()
+        let backend = FakeBackend()
+        let rules = RulesFile(rules: [AppRule(bundleID: "com.test.app", appName: "Test", opacity: 0.4)])
+        let m = makeModel(windows: ws, backend: backend, rules: rules)
+        let w = win(1)
+        ws.list = [w]
+        m.refresh(); await settle()
+        #expect(backend.applied[w.id] == 0.4)
+
+        // User manually resets the window, then switches to another Space and back.
+        m.reset(w.id)
+        ws.list = []
+        ws.offScreenIDs = [w.id]
+        m.refresh(); await settle()
+
+        ws.list = [w]
+        ws.offScreenIDs = []
         m.refresh(); await settle()
         #expect(backend.applied.isEmpty)
     }
@@ -128,5 +162,80 @@ private func settle() async { try? await Task.sleep(nanoseconds: 60_000_000) }
         m.exclude(app: g)
         #expect(m.rule(for: g) == nil)
         #expect(m.rules.isExcluded("com.test.app"))
+    }
+
+    @Test func skipsRepeatedTCCPollingOncePermissionsAreGranted() {
+        final class PermProbe: @unchecked Sendable {
+            var count = 0
+            var status = PermissionStatus(accessibility: false, screenRecording: true)
+        }
+        let probe = PermProbe()
+        let ws = FakeWindows()
+        let backend = FakeBackend()
+        let m = makeModel(windows: ws, backend: backend) {
+            probe.count += 1
+            return probe.status
+        }
+
+        // While a permission is missing, refresh keeps polling so onboarding updates live.
+        m.refresh()
+        m.refresh()
+        #expect(probe.count == 2)
+        #expect(!m.permissions.allGranted)
+
+        // Once both permissions are granted, subsequent refreshes stop hitting TCC.
+        probe.status = PermissionStatus(accessibility: true, screenRecording: true)
+        m.refresh()
+        #expect(probe.count == 3)
+        #expect(m.permissions.allGranted)
+
+        m.refresh()
+        m.refresh()
+        m.refresh()
+        #expect(probe.count == 3)
+
+        // Explicit refresh (e.g. popover open / app activation / wake) re-checks immediately.
+        probe.status = PermissionStatus(accessibility: true, screenRecording: false)
+        m.refreshPermissions()
+        #expect(probe.count == 4)
+        #expect(!m.permissions.screenRecording)
+    }
+
+    @Test func debouncesRuleDiskWritesDuringSliderDragAndFlushesOnShutdown() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("seethru-debounce-\(UUID().uuidString)/rules.json")
+        let ws = FakeWindows(); ws.list = [win(1)]
+        let backend = FakeBackend()
+        let m = makeModel(windows: ws, backend: backend, rulesURL: url, ruleSaveDebounce: 0.12)
+        m.refresh()
+        let g = m.groups[0]
+
+        // Remember writes immediately.
+        m.setOpacity(app: g, 0.7)
+        m.remember(app: g)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+
+        // Remove file so we can verify continuous drags defer disk writes until debounce expires.
+        try FileManager.default.removeItem(at: url)
+        for step in [0.65, 0.60, 0.55, 0.50, 0.42] {
+            m.setOpacity(app: g, step)
+        }
+        // In-memory rule reflects the latest value immediately, without hammering disk synchronously.
+        #expect(m.rule(for: g)?.opacity == 0.42)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+
+        // After the debounce interval, the final opacity is persisted once.
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        let loaded = RulesStore(url: url)
+        #expect(loaded.load() == nil)
+        #expect(loaded.file.rule(for: "com.test.app")?.opacity == 0.42)
+
+        // Shutdown flushes any still-pending debounced write synchronously before quitting.
+        try FileManager.default.removeItem(at: url)
+        m.setOpacity(app: g, 0.28)
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        m.shutdown()
+        let flushed = RulesStore(url: url)
+        #expect(flushed.load() == nil)
+        #expect(flushed.file.rule(for: "com.test.app")?.opacity == 0.28)
     }
 }
