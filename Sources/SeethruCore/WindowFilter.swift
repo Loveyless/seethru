@@ -6,17 +6,19 @@ public struct RawWindow: Equatable, Sendable {
     public var number: UInt32
     public var pid: Int32
     public var ownerName: String
+    public var bundleID: String?
     public var title: String
     public var layer: Int
     public var bounds: CGRect
     public var alpha: Double
     public var isOnScreen: Bool
 
-    public init(number: UInt32, pid: Int32, ownerName: String, title: String = "", layer: Int = 0,
+    public init(number: UInt32, pid: Int32, ownerName: String, bundleID: String? = nil, title: String = "", layer: Int = 0,
                 bounds: CGRect, alpha: Double = 1, isOnScreen: Bool = true) {
         self.number = number
         self.pid = pid
         self.ownerName = ownerName
+        self.bundleID = bundleID
         self.title = title
         self.layer = layer
         self.bounds = bounds
@@ -26,8 +28,28 @@ public struct RawWindow: Equatable, Sendable {
 }
 
 public enum WindowFilter {
-    /// System owners that publish layer-0 windows which are not real app windows.
+    /// System owners that publish layer-0 windows which are not real app windows (covers bundleless Window Server
+    /// and serves as a fallback alongside `systemBundleIDs`).
     public static let systemOwners: Set<String> = ["Window Server", "Dock", "Control Center", "Notification Center", "Spotlight"]
+
+    /// Bundle IDs of macOS system UI processes whose layer-0 windows are not real app windows.
+    /// Filtering by bundle ID works across all system locales (e.g. "程序坞", "控制中心", "通知中心", "墙纸").
+    public static let systemBundleIDs: Set<String> = [
+        "com.apple.dock",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.Spotlight",
+        "com.apple.WindowManager",
+        "com.apple.systemuiserver",
+        "com.apple.wallpaper.agent",
+        "com.apple.loginwindow",
+        "com.apple.universalcontrol",
+    ]
+
+    public static func isSystemBundleID(_ bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return systemBundleIDs.contains(bundleID)
+    }
 
     public static func parse(_ dict: [String: Any]) -> RawWindow? {
         guard let number = (dict[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
@@ -57,6 +79,7 @@ public enum WindowFilter {
                 && $0.bounds.width >= minSize
                 && $0.bounds.height >= minSize
                 && !systemOwners.contains($0.ownerName)
+                && !isSystemBundleID($0.bundleID)
         }
     }
 

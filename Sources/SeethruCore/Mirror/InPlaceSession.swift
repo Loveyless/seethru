@@ -31,13 +31,16 @@ final class InPlaceSession: OverlaySession {
     private var shown = false
     private var suspended = false
     private var transitioning = false
+    private var resuming = false
     private var ended = false
     private var nextResumeAttempt = Date.distantPast
     private var rebuilding = false
+    private var rebuildAgain = false
     private var syncing = false
     private var syncAgain = false
     private var configuring = false
     private var configAgain = false
+    private var lastAlphaUpdate = Date.distantPast
     private var lastHoles: [CGRect]?
     private var streamFailures: [Date] = []
     private var watchdog = CaptureWatchdog()
@@ -59,8 +62,7 @@ final class InPlaceSession: OverlaySession {
     /// The window capture runs at 60 fps while the window draws and at 10 fps once it has been still for a while:
     /// ScreenCaptureKit keeps sending frames for a window that has not changed, and each one costs a layer assignment
     /// and a composite. Any change, or any input from the user, puts it back to full rate.
-    private var slowCapture = false
-    private var lastRateChange = Date.distantPast
+    private var rate = CaptureRateController()
     private let log = Logger(subsystem: "io.github.seethru", category: "session")
 
     init(window: WindowInfo, alpha: Double, hub: BackdropHub, coordinator: StackCoordinator) {
@@ -100,12 +102,16 @@ final class InPlaceSession: OverlaySession {
     }
 
     func update(alpha: Double, options: WindowOptions) {
-        let animate = abs(alpha - self.alpha) > 0.001
+        let now = Date()
+        let delta = abs(alpha - self.alpha)
+        // Animate discrete jumps (hotkeys / presets), but track continuous scrubber drags immediately without lag.
+        let animate = delta >= 0.08 && now.timeIntervalSince(lastAlphaUpdate) > 0.08
+        lastAlphaUpdate = now
         self.alpha = alpha
         guard let overlay else { return }
         if animate {
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.18
+                ctx.duration = 0.14
                 overlay.animator().alphaValue = alpha
             }
         } else {
@@ -137,9 +143,11 @@ final class InPlaceSession: OverlaySession {
     func tick(_ snap: WindowGeometry.Snapshot, ours: Set<UInt32>) -> Bool {
         guard !ended, !transitioning else { return false }
         let now = Date()
-        guard let i = snap.index[window.id.number] else {
-            // Not on screen: minimized, hidden app, another Space, or closed. The full-list lookup is slower, so
-            // while suspended it runs about once a second.
+        let screens = ScreenGeometry.cgScreenFrames()
+        guard let i = snap.index[window.id.number],
+              SpacePanelPolicy.isWindowOnScreen(bounds: snap.entries[i].bounds, screens: screens) else {
+            // Not on screen (minimized, hidden app, another Space, mid-swipe off-screen, or closed). The full-list
+            // lookup is slower, so while suspended it runs about once a second.
             if !suspended {
                 if WindowGeometry.state(of: window.id.number) == nil { end(nil) } else { Task { await suspend() } }
             } else if now.timeIntervalSince(lastExistenceCheck) > 1 {
@@ -170,7 +178,24 @@ final class InPlaceSession: OverlaySession {
         }
         lastDisplayID = overlay.screen?.displayID
         updateHoles(snap, index: i, ours: ours)
-        if shown, !overlay.isVisible { showGroup() } // something hid the panels: put them back
+        if shown {
+            if SpacePanelPolicy.needsReattach(
+                shown: shown,
+                overlayVisible: overlay.isVisible,
+                overlayOnActiveSpace: overlay.isOnActiveSpace,
+                covers: covers.map { ($0.isVisible, $0.isOnActiveSpace) }
+            ) {
+                log.notice("panels left the active Space or hid; reattaching to active Space")
+                reattachGroup()
+                Task { await hub.refreshFilters() }
+            } else if SpacePanelPolicy.coversNeedSync(
+                shown: shown,
+                coverCount: covers.count,
+                visibleRectCount: BackdropCover.visibleRects(origin: frame.origin, size: frame.size).count
+            ) {
+                scheduleSync()
+            }
+        }
         if !shown, !emptyCapture { // hidden without a reason: the transparency would silently look like none
             log.notice("panels were hidden with nothing to explain it; putting them back")
             panelsBack()
@@ -183,31 +208,42 @@ final class InPlaceSession: OverlaySession {
         return moved
     }
 
+    /// Re-aligns AppKit coordinates, capture pixel scale, and backdrop covers when displays are plugged, unplugged,
+    /// rearranged, or rescaled (a primary display height change shifts AppKit Y even if CG bounds stay identical).
+    func handleScreenParametersDidChange() {
+        guard !ended, !suspended, !transitioning, let overlay else { return }
+        let screens = ScreenGeometry.cgScreenFrames()
+        if let latest = WindowGeometry.state(of: window.id.number) {
+            guard latest.onScreen, SpacePanelPolicy.isWindowOnScreen(bounds: latest.bounds, screens: screens) else {
+                Task { await suspend() }
+                return
+            }
+            frame = latest.bounds
+        }
+        overlay.setFrame(ScreenGeometry.appKitFrame(fromCG: frame), display: false)
+        overlayView.frame = NSRect(origin: .zero, size: frame.size)
+        lastDisplayID = overlay.screen?.displayID
+        lastHoles = nil
+        rate.wake(at: Date())
+        scheduleWindowConfig()
+        Task { @MainActor [weak self] in
+            guard let self, !self.ended, !self.suspended else { return }
+            await self.rebuildCovers()
+            if self.shown, !self.ended, !self.suspended { self.showGroup() }
+        }
+    }
+
     /// The user did something (click, drag, scroll): whatever they are about to see has to be at full rate now, not
     /// after the next sample notices the window changing.
     func noteUserActivity() {
-        guard slowCapture else { return }
-        slowCapture = false
-        lastRateChange = Date()
+        guard rate.wake(at: Date()) else { return }
         scheduleWindowConfig()
         log.debug("input; capture rate back to 60 fps")
     }
 
-    /// Slow is cautious (two seconds of stillness, and at most once every three seconds), fast is immediate: a video
-    /// that starts must not be shown at 10 fps for a moment. Reconfiguring the stream costs a frame, so it is worth
-    /// being slow about going slow.
     private func updateCaptureRate(_ now: Date) {
-        let still = now.timeIntervalSince(sink.frameChangedAt) > 2
-        if still {
-            guard !slowCapture, now.timeIntervalSince(lastRateChange) > 3 else { return }
-            slowCapture = true
-            log.debug("window has been still; capturing at 10 fps")
-        } else {
-            guard slowCapture else { return }
-            slowCapture = false
-            log.debug("window is drawing; capturing at 60 fps")
-        }
-        lastRateChange = now
+        guard rate.evaluate(lastChange: sink.frameChangedAt, at: now) else { return }
+        log.debug("window capture rate -> \(self.rate.fps) fps")
         scheduleWindowConfig()
     }
 
@@ -372,7 +408,11 @@ final class InPlaceSession: OverlaySession {
     private func resume() async {
         guard suspended, !transitioning, !ended, Date() >= nextResumeAttempt else { return }
         transitioning = true
-        defer { transitioning = false }
+        resuming = true
+        defer {
+            transitioning = false
+            resuming = false
+        }
         overlay.setFrame(ScreenGeometry.appKitFrame(fromCG: frame), display: false)
         overlayView.frame = NSRect(origin: .zero, size: frame.size)
         var started = false
@@ -384,8 +424,28 @@ final class InPlaceSession: OverlaySession {
             log.error("window is on screen again but cannot be captured yet")
             return
         }
+        // Re-check bounds after stream startup: during a Space swipe the window may have settled to its real position
+        // or the user may have cancelled the swipe and left it off-screen.
+        let screens = ScreenGeometry.cgScreenFrames()
+        guard let latest = WindowGeometry.state(of: window.id.number),
+              latest.onScreen,
+              SpacePanelPolicy.isWindowOnScreen(bounds: latest.bounds, screens: screens) else {
+            if let s = stream { try? await s.stopCapture() }
+            stream = nil
+            sink.clear()
+            return
+        }
+        if latest.bounds != frame {
+            let resized = latest.bounds.size != frame.size
+            frame = latest.bounds
+            overlay.setFrame(ScreenGeometry.appKitFrame(fromCG: frame), display: false)
+            overlayView.frame = NSRect(origin: .zero, size: frame.size)
+            if resized { try? await stream?.updateConfiguration(windowConfiguration()) }
+        }
         await rebuildCovers()
+        guard !ended else { return }
         for _ in 0..<20 where !(sink.frameCount > 0 && covers.allSatisfy(\.hasFrames)) { try? await Task.sleep(nanoseconds: 25_000_000) }
+        guard !ended else { return }
         suspended = false
         watchdog.reset()
         captureFailures = 0
@@ -417,6 +477,7 @@ final class InPlaceSession: OverlaySession {
         catch { throw BackendError.captureFailed(error.localizedDescription) }
         guard let scw = content.windows.first(where: { $0.windowID == window.id.number }) else { throw BackendError.windowNotFound }
         sink.clear()
+        rate.reset(at: Date())
         let s = SCStream(filter: SCContentFilter(desktopIndependentWindow: scw),
                          configuration: windowConfiguration(), delegate: sink)
         sink.expect(s)
@@ -435,16 +496,36 @@ final class InPlaceSession: OverlaySession {
 
     /// Keep one backdrop per screen the window touches.
     private func rebuildCovers() async {
-        guard !rebuilding else { return }
+        if rebuilding { rebuildAgain = true; return }
         rebuilding = true
         defer { rebuilding = false }
-        covers.forEach { $0.stop() }
-        covers.removeAll()
-        for rect in BackdropCover.visibleRects(origin: frame.origin, size: frame.size) {
-            let c = BackdropCover(rect: rect, originalID: window.id.number, hub: hub, floating: true)
-            do { try await c.start(); covers.append(c) } catch { c.stop() }
-        }
-        lastHoles = nil
+        repeat {
+            rebuildAgain = false
+            covers.forEach { $0.stop() }
+            covers.removeAll()
+            guard !ended, (!suspended || resuming) else { return }
+            var built: [BackdropCover] = []
+            for rect in BackdropCover.visibleRects(origin: frame.origin, size: frame.size) {
+                let c = BackdropCover(rect: rect, originalID: window.id.number, hub: hub, floating: true)
+                do {
+                    try await c.start()
+                    guard !ended, (!suspended || resuming) else {
+                        c.stop()
+                        built.forEach { $0.stop() }
+                        return
+                    }
+                    built.append(c)
+                } catch {
+                    c.stop()
+                }
+            }
+            guard !ended, (!suspended || resuming) else {
+                built.forEach { $0.stop() }
+                return
+            }
+            covers = built
+            lastHoles = nil
+        } while rebuildAgain && !ended && (!suspended || resuming)
     }
 
     /// Coalesces backdrop updates while the window is being dragged or resized.
@@ -455,18 +536,20 @@ final class InPlaceSession: OverlaySession {
             repeat {
                 syncAgain = false
                 await syncCovers()
-            } while syncAgain && !ended
+            } while syncAgain && !ended && !suspended
             syncing = false
         }
     }
 
     private func syncCovers() async {
+        guard !ended, !suspended, !transitioning else { return }
         let rects = BackdropCover.visibleRects(origin: frame.origin, size: frame.size)
         var ok = rects.count == covers.count
         if ok { for (c, r) in zip(covers, rects) where !(await c.update(rect: r)) { ok = false } }
+        guard !ended, !suspended, !transitioning else { return }
         if !ok {
             await rebuildCovers()
-            if shown { showGroup() }
+            if shown, !ended, !suspended { showGroup() }
         }
         lastHoles = nil
     }
@@ -478,8 +561,9 @@ final class InPlaceSession: OverlaySession {
         Task { @MainActor in
             repeat {
                 configAgain = false
+                guard !ended, !suspended else { break }
                 try? await stream?.updateConfiguration(windowConfiguration())
-            } while configAgain && !ended
+            } while configAgain && !ended && !suspended
             configuring = false
         }
     }
@@ -488,8 +572,21 @@ final class InPlaceSession: OverlaySession {
     private func showGroup() {
         guard !ended, let overlay else { return }
         shown = true
+        overlay.alphaValue = alpha
         covers.forEach { $0.setVisible(true) }
+        if !overlay.isOnActiveSpace { overlay.orderOut(nil) }
         overlay.orderFrontRegardless()
+    }
+
+    /// Forces both backdrop and overlay panels off their previous Space and back onto the currently active Space.
+    private func reattachGroup() {
+        guard !ended, !suspended, let overlay else { return }
+        shown = true
+        overlay.alphaValue = alpha
+        covers.forEach { $0.reattachToActiveSpace() }
+        overlay.orderOut(nil)
+        overlay.orderFrontRegardless()
+        lastHoles = nil
     }
 
     private func hideGroup() {
@@ -509,7 +606,7 @@ final class InPlaceSession: OverlaySession {
         p.hidesOnDeactivate = false
         p.canHide = false
         p.level = .floating
-        p.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
+        p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
         p.alphaValue = alpha
         let v = NSView(frame: NSRect(origin: .zero, size: frame.size))
         v.wantsLayer = true
@@ -535,8 +632,8 @@ final class InPlaceSession: OverlaySession {
         c.pixelFormat = kCVPixelFormatType_32BGRA
         c.showsCursor = false
         c.queueDepth = 3
-        // A still window does not need 60 frames a second; see `slowCapture`.
-        c.minimumFrameInterval = CMTime(value: 1, timescale: slowCapture ? 10 : 60)
+        // A still window does not need 60 frames a second; see `CaptureRateController`.
+        c.minimumFrameInterval = CMTime(value: 1, timescale: rate.fps)
         c.ignoreShadowsSingleWindow = true
         // Alpha is pinned rather than left to defaults, so no OS-side change can start backing the parts of a window
         // that have not drawn with white and turn a repaint into a white block.

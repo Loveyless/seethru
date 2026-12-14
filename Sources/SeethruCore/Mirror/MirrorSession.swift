@@ -32,6 +32,8 @@ final class MirrorSession: OverlaySession {
     private var ended = false
     private var covers: [BackdropCover] = []
     private var refreshingCovers = false
+    private var screenObserver: NSObjectProtocol?
+    private var lastAlphaUpdate = Date.distantPast
 
     init(window: WindowInfo, alpha: Double, options: WindowOptions, resolver: any AXWindowIDResolving, journal: HiddenWindowJournal, hub: BackdropHub) {
         self.hub = hub
@@ -85,10 +87,27 @@ final class MirrorSession: OverlaySession {
         timer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleScreenParametersDidChange() }
+        }
+    }
+
+    private func handleScreenParametersDidChange() {
+        guard !ended, let panel else { return }
+        panel.setFrame(ScreenGeometry.appKitFrame(fromCG: CGRect(origin: home, size: size)), display: true)
+        if let stream { Task { try? await stream.updateConfiguration(configuration()) } }
+        hub.handleScreenParametersDidChange()
+        if hidden { Task { await refreshCovers() } }
     }
 
     func update(alpha: Double, options: WindowOptions) {
-        let animate = abs(alpha - self.alpha) > 0.001
+        let now = Date()
+        let animate = abs(alpha - self.alpha) >= 0.08 && now.timeIntervalSince(lastAlphaUpdate) > 0.08
+        lastAlphaUpdate = now
         self.alpha = alpha
         self.options = options
         applyPanelState(animated: animate)
@@ -99,6 +118,8 @@ final class MirrorSession: OverlaySession {
         guard !ended else { return }
         ended = true
         timer?.invalidate()
+        if let o = screenObserver { NotificationCenter.default.removeObserver(o) }
+        screenObserver = nil
         clearCovers()
         revealOriginal()
         if let s = stream { Task { try? await s.stopCapture() } }
@@ -108,6 +129,8 @@ final class MirrorSession: OverlaySession {
 
     private func abort() async {
         ended = true
+        if let o = screenObserver { NotificationCenter.default.removeObserver(o) }
+        screenObserver = nil
         clearCovers()
         revealOriginal()
         if let s = stream { try? await s.stopCapture() }
@@ -186,6 +209,7 @@ final class MirrorSession: OverlaySession {
         view.targetOrigin = anchor
         if hidden, BackdropCover.visibleRects(origin: anchor, size: size) != covers.map(\.rect) { Task { await refreshCovers() } }
         if tickCount % 3 == 0 { keepZOrder() }
+        if tickCount % 3 == 0 { hub.evaluateCaptureRates(at: Date()) }
         if tickCount % 10 == 0, !CGWindowListContains(window.id.number) { end(nil) }
     }
 
@@ -230,7 +254,7 @@ final class MirrorSession: OverlaySession {
         p.isReleasedWhenClosed = false
         p.hidesOnDeactivate = false
         p.canHide = false
-        p.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
+        p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
         p.becomesKeyOnlyIfNeeded = true
         p.acceptsMouseMovedEvents = true
         let v = MirrorView(frame: NSRect(origin: .zero, size: size))
@@ -257,7 +281,7 @@ final class MirrorSession: OverlaySession {
         panel.ignoresMouseEvents = options.clickThrough
         if animated {
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.18
+                ctx.duration = 0.14
                 panel.animator().alphaValue = alpha
             }
         } else {

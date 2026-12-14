@@ -2,9 +2,10 @@ import CoreGraphics
 import Testing
 @testable import SeethruCore
 
-private func raw(_ n: UInt32, pid: Int32 = 100, owner: String = "App", layer: Int = 0,
+private func raw(_ n: UInt32, pid: Int32 = 100, owner: String = "App", bundleID: String? = nil, layer: Int = 0,
                  w: CGFloat = 800, h: CGFloat = 600, onScreen: Bool = true) -> RawWindow {
-    RawWindow(number: n, pid: pid, ownerName: owner, layer: layer, bounds: CGRect(x: 0, y: 0, width: w, height: h), isOnScreen: onScreen)
+    RawWindow(number: n, pid: pid, ownerName: owner, bundleID: bundleID, layer: layer,
+              bounds: CGRect(x: 0, y: 0, width: w, height: h), isOnScreen: onScreen)
 }
 
 private func info(_ n: UInt32, pid: Int32, owner: String) -> WindowInfo {
@@ -28,6 +29,19 @@ private func info(_ n: UInt32, pid: Int32, owner: String) -> WindowInfo {
     @Test func dropsOwnWindowsAndSystemOwners() {
         let out = WindowFilter.filter([raw(1, pid: 7), raw(2, owner: "Dock"), raw(3, owner: "Window Server"), raw(4, pid: 8)], ownPID: 7)
         #expect(out.map(\.number) == [4])
+    }
+
+    @Test func dropsLocalizedSystemAppsByBundleID() {
+        // In Chinese macOS, kCGWindowOwnerName is localized ("程序坞", "控制中心", "通知中心", "墙纸").
+        let out = WindowFilter.filter([
+            raw(1, pid: 10, owner: "程序坞", bundleID: "com.apple.dock"),
+            raw(2, pid: 11, owner: "控制中心", bundleID: "com.apple.controlcenter"),
+            raw(3, pid: 12, owner: "通知中心", bundleID: "com.apple.notificationcenterui"),
+            raw(4, pid: 13, owner: "墙纸", bundleID: "com.apple.wallpaper.agent"),
+            raw(5, pid: 14, owner: "聚焦", bundleID: "com.apple.Spotlight"),
+            raw(6, pid: 15, owner: "访达", bundleID: "com.apple.finder"),
+        ], ownPID: 1)
+        #expect(out.map(\.number) == [6])
     }
 
     @Test func parsesCGWindowDictionary() {

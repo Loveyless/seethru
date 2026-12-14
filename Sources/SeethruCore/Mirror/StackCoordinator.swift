@@ -18,12 +18,19 @@ final class StackCoordinator {
     /// How long one movement keeps the timer fast: a drag keeps sending events, a single move does not.
     private static let movingFor: TimeInterval = 0.8
 
+    private unowned let hub: BackdropHub
     private var sessions: [ObjectIdentifier: InPlaceSession] = [:]
     private var timer: Timer?
     private var timerInterval: TimeInterval = 0
     private var mouseMonitor: Any?
+    private var spaceObserver: NSObjectProtocol?
+    private var screenObserver: NSObjectProtocol?
     private var movingUntil = Date.distantPast
     private var stillSince = Date()
+
+    init(hub: BackdropHub) {
+        self.hub = hub
+    }
 
     func register(_ s: InPlaceSession) {
         sessions[ObjectIdentifier(s)] = s
@@ -43,6 +50,7 @@ final class StackCoordinator {
                     self.stillSince = Date()
                     // Scrolling or dragging is about to change what is on screen: full rate before the frames arrive.
                     self.sessions.values.forEach { $0.noteUserActivity() }
+                    self.hub.noteUserActivity()
                     self.tick()
                 }
             }
@@ -52,7 +60,45 @@ final class StackCoordinator {
             // that were there before scrolling was added.
             let basic: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .otherMouseDown]
             mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: basic) { [weak self] _ in
-                DispatchQueue.main.async { MainActor.assumeIsolated { self?.tick() } }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.hub.noteUserActivity()
+                        self.tick()
+                    }
+                }
+            }
+        }
+        // Re-check Space attachment immediately once macOS finishes switching Spaces (3-finger swipe / Mission Control).
+        // Let `tick()` evaluate against a fresh window snapshot so outgoing windows suspend instead of flashing on the new Space.
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.movingUntil = Date().addingTimeInterval(Self.movingFor)
+                self.stillSince = Date()
+                self.hub.noteUserActivity()
+                self.tick()
+            }
+        }
+        // Re-sync coordinates, Retina scales, and backdrop covers when external displays are attached/detached/rescaled.
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.movingUntil = Date().addingTimeInterval(Self.movingFor)
+                self.stillSince = Date()
+                self.hub.handleScreenParametersDidChange()
+                for s in Array(self.sessions.values) {
+                    s.handleScreenParametersDidChange()
+                }
+                self.tick()
             }
         }
     }
@@ -65,6 +111,10 @@ final class StackCoordinator {
         timerInterval = 0
         if let m = mouseMonitor { NSEvent.removeMonitor(m) }
         mouseMonitor = nil
+        if let o = spaceObserver { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        spaceObserver = nil
+        if let o = screenObserver { NotificationCenter.default.removeObserver(o) }
+        screenObserver = nil
         movingUntil = .distantPast
     }
 
@@ -94,5 +144,6 @@ final class StackCoordinator {
             movingUntil = now.addingTimeInterval(Self.movingFor)
             stillSince = now
         }
+        hub.evaluateCaptureRates(at: now)
     }
 }

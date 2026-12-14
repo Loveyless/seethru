@@ -32,7 +32,7 @@ final class BackdropCover {
         p.hidesOnDeactivate = false
         p.canHide = false
         p.level = floating ? .floating : .normal
-        p.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
+        p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
         let v = NSView(frame: NSRect(origin: .zero, size: rect.size))
         v.wantsLayer = true
         v.layer?.contentsGravity = .resize
@@ -42,6 +42,8 @@ final class BackdropCover {
     }
 
     var windowNumber: Int { panel.windowNumber }
+    var isVisible: Bool { panel.isVisible }
+    var isOnActiveSpace: Bool { panel.isOnActiveSpace }
     var displayID: CGDirectDisplayID? { ScreenGeometry.displayID(for: rect) }
 
     func start() async throws {
@@ -65,7 +67,21 @@ final class BackdropCover {
 
     func setHoles(_ holes: [CGRect]) { HoleMask.apply(to: view.layer, rect: rect, holes: holes) }
     func order(above windowNumber: Int) { panel.order(.above, relativeTo: windowNumber) }
-    func setVisible(_ visible: Bool) { visible ? panel.orderFrontRegardless() : panel.orderOut(nil) }
+
+    func setVisible(_ visible: Bool) {
+        if visible {
+            if !panel.isOnActiveSpace { panel.orderOut(nil) }
+            panel.orderFrontRegardless()
+        } else {
+            panel.orderOut(nil)
+        }
+    }
+
+    /// Detaches from any previous Space before ordering front so `.moveToActiveSpace` attaches to the active desktop.
+    func reattachToActiveSpace() {
+        panel.orderOut(nil)
+        panel.orderFrontRegardless()
+    }
 
     func stop() {
         hub.detach(self)

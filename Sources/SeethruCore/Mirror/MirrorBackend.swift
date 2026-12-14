@@ -15,13 +15,14 @@ public final class MirrorBackend: OpacityBackend {
     private let resolver: any AXWindowIDResolving
     private let journal: HiddenWindowJournal
     private let hub = BackdropHub()
-    private let coordinator = StackCoordinator()
+    private let coordinator: StackCoordinator
     private var sessions: [WindowID: any OverlaySession] = [:]
     private var starting: [WindowID: (value: Double, options: WindowOptions)] = [:]
 
     public init(resolver: any AXWindowIDResolving = DynamicAXWindowIDResolver(), journal: HiddenWindowJournal = HiddenWindowJournal()) {
         self.resolver = resolver
         self.journal = journal
+        self.coordinator = StackCoordinator(hub: hub)
     }
 
     public func setOpacity(_ window: WindowInfo, value: Double, options: WindowOptions) async throws {
@@ -55,12 +56,18 @@ public final class MirrorBackend: OpacityBackend {
             starting[window.id] = nil
             throw error
         }
-        let latest = starting.removeValue(forKey: window.id)
+        guard let latest = starting.removeValue(forKey: window.id),
+              !(latest.value >= 0.999 && latest.options == .none) else {
+            // Cancelled or reset back to opaque while the stream was starting up.
+            session.stop()
+            return
+        }
         sessions[window.id] = session
-        if let latest { session.update(alpha: latest.value, options: latest.options) }
+        session.update(alpha: latest.value, options: latest.options)
     }
 
     public func restore(_ id: WindowID) {
+        starting.removeValue(forKey: id)
         sessions.removeValue(forKey: id)?.stop()
     }
 
